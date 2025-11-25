@@ -1,0 +1,28 @@
+# MDLMN Customer Complaint Monitoring Agent
+# Python Package Requirements
+
+# Core dependencies
+openpyxl>=3.1.2          # Excel file manipulation
+python-dotenv>=1.0.0      # Environment variable management
+
+# Reddit monitoring
+praw>=7.7.1               # Reddit API wrapper
+
+# Twitter monitoring  
+tweepy>=4.14.0            # Twitter API v2 wrapper
+
+# Data processing
+pandas>=2.0.0             # Data analysis (optional, for advanced processing)
+
+# Scheduling (optional, for automated runs)
+schedule>=1.2.0           # Simple job scheduling
+apscheduler>=3.10.0       # Advanced scheduling alternative
+
+# Optional: Web scraping for platforms without APIs
+beautifulsoup4>=4.12.0    # HTML parsing
+requests>=2.31.0          # HTTP requests
+selenium>=4.15.0          # Browser automation (for sites requiring JS)
+
+# Optional: Notifications
+# slack-sdk>=3.23.0       # Slack notifications
+# python-telegram-bot>=20.6  # Telegram notifications
