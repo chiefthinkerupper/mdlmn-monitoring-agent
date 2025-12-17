@@ -1,699 +1,1223 @@
+#!/usr/bin/env python3
 """
-MDLMN Customer Complaint Monitoring Agent
-==========================================
+MDLMN Customer Complaint Monitoring Agent (RSS Version)
+=======================================================
 
-Automated daily monitoring of customer complaints across multiple platforms.
+This script monitors Reddit communities for customer pain points using RSS feeds.
+NO API APPROVAL REQUIRED - works immediately with public RSS feeds.
 
 Features:
-- Reddit monitoring via PRAW (Reddit API)
-- Twitter/X monitoring via tweepy
-- LinkedIn monitoring (requires authentication)
-- Automated logging to Excel tracker
-- Daily summary reports
-- Priority scoring based on engagement
+- Searches targeted subreddits for specific pain points via RSS
+- Classifies complaints by persona (BDR, SDR, solopreneur, etc.)
+- Scores findings by engagement and persona relevance
+- Logs results to Excel with smart formatting
+- Runs on autopilot (daily scheduled checks)
 
-Setup Requirements:
-1. API credentials (see SETUP.md)
-2. Python packages (see requirements.txt)
-3. Environment variables for credentials
+Limitations vs API version:
+- Cannot retrieve comment text (only comment count)
+- Search is less precise than API
+- Rate limiting is informal (be respectful)
+
+Usage:
+    python monitoring_agent_rss.py
+
+Author: Ralph Esposito
+Created for: MDLMN customer research
+License: MIT
 """
 
-import os
+import feedparser
 import re
+import os
+import time
 from datetime import datetime, timedelta
+from urllib.parse import quote_plus
+from dataclasses import dataclass, field
 from typing import List, Dict, Optional
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-import json
+import html
 
-# ============================================================================
+# Optional imports - graceful degradation
+try:
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    EXCEL_AVAILABLE = True
+except ImportError:
+    EXCEL_AVAILABLE = False
+
+# Google Sheets support
+try:
+    import gspread
+    from gspread.exceptions import SpreadsheetNotFound, WorksheetNotFound
+    GSHEETS_AVAILABLE = True
+except ImportError:
+    GSHEETS_AVAILABLE = False
+
+
+# =============================================================================
 # CONFIGURATION
-# ============================================================================
+# =============================================================================
 
+# Get the directory where this script is located
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPORTS_DIR = os.path.join(SCRIPT_DIR, "Reports")
+
+# Ensure Reports directory exists
+os.makedirs(REPORTS_DIR, exist_ok=True)
+
+@dataclass
 class Config:
-    """Configuration for monitoring agent"""
+    """Centralized configuration for the monitoring agent."""
+
+    # Output file paths (relative to script directory)
+    TRACKER_FILE: str = os.path.join(SCRIPT_DIR, "MDLMN_Customer_Complaint_Monitoring_Tracker.xlsx")
+    REPORT_FILE: str = os.path.join(REPORTS_DIR, f"monitoring_report_{datetime.now().strftime('%Y-%m-%d')}.txt")
     
-    # Excel file path
-    TRACKER_FILE = "MDLMN_Customer_Complaint_Monitoring_Tracker.xlsx"
+    # Google Sheets settings
+    USE_GOOGLE_SHEETS: bool = True  # Set to False to use Excel instead
+    GOOGLE_SHEETS_NAME: str = "MDLMN_Customer_Complaint_Monitoring_Tracker"
+    SERVICE_ACCOUNT_FILE: str = os.path.join(SCRIPT_DIR, "service_account.json")
     
-    # Search terms by pain point
-    SEARCH_TERMS = {
-        "Privacy Invasion": [
-            "personal phone number clients",
-            "personal cell prospects",
-            "work life boundaries sales",
-            "clients calling personal phone",
-        ],
-        "Workflow Efficiency": [
-            "copy pasting phone numbers",
-            "calling from Google Sheets",
-            "dialing from Airtable",
-            "click to call spreadsheet",
-        ],
-        "Budget Constraints": [
-            "phone system too expensive",
-            "can't afford RingCentral",
-            "cheap business phone number",
-            "phone system for solopreneur",
-        ],
-        "Work-Life Boundaries": [
-            "clients calling nights weekends",
-            "customers calling personal cell",
-            "separate work personal phone",
-        ],
-        "Tool Compatibility": [
-            "CRM calling doesn't work",
-            "click to call LinkedIn",
-            "universal dialer",
-        ],
-    }
+    # Reddit RSS base URL
+    REDDIT_BASE: str = "https://www.reddit.com"
     
-    # Reddit subreddits to monitor
-    REDDIT_SUBREDDITS = [
+    # Search terms organized by category
+    SEARCH_TERMS: Dict[str, List[str]] = field(default_factory=lambda: {
+        
+        # =================================================================
+        # PROBLEM-AWARE (People experiencing pain points)
+        # =================================================================
+        
+        "privacy_boundaries": [
+            "clients have my cell",
+            "gave out my personal number",
+            "customers texting me at night",
+            "prospects calling my cell",
+            "work calls on personal phone",
+            "separate work personal number",
+            "regret giving my number",
+            "boundaries with clients",
+            "hate giving out my cell",
+            "customers have my personal number",
+            "clients texting my personal",
+            "need to separate work and personal",
+            "don't want to give out my number",
+        ],
+        
+        "workflow_friction": [
+            "dialing all day",
+            "manual dialing",
+            "copying phone numbers",
+            "hate cold calling",
+            "faster way to dial",
+            "dialing prospects",
+            "copy paste phone numbers",
+            "calling from spreadsheet",
+        ],
+        
+        "cost_concerns": [
+            "power dialer too expensive",
+            "dialer for small team",
+            "affordable phone system",
+            "cheap business phone",
+            "simple phone solution",
+            "lightweight dialer",
+            "too many sales tools",
+        ],
+        
+        "professionalism": [
+            "look more professional",
+            "business number for freelance",
+            "need a business line",
+            "second phone line",
+            "virtual number for business",
+            "professional phone presence",
+            "second line for work",
+        ],
+        
+        # =================================================================
+        # SOLUTION-SEEKING (People actively looking for tools)
+        # =================================================================
+        
+        "chrome_extensions": [
+            "Chrome extensions I use",
+            "browser extensions for sales",
+            "Chrome extensions for productivity",
+            "favorite Chrome extensions",
+            "must have extensions",
+            "extensions for prospecting",
+            "click to call extension",
+            "phone number extension",
+            "dialer extension",
+            "sales extensions Chrome",
+        ],
+        
+        "browser_calling": [
+            "phone calls from browser",
+            "calling from computer",
+            "call from laptop",
+            "make calls from Chrome",
+            "VoIP in browser",
+            "web browser phone calls",
+            "transfer call to mobile",
+            "calls ring on my phone",
+            "forward calls to cell",
+            "call on computer answer on phone",
+            "desktop to mobile calling",
+        ],
+        
+        "lightweight_crm": [
+            "free CRM for calls",
+            "track calls and clients",
+            "simple CRM freelance",
+            "CRM for solopreneur",
+            "best free CRM",
+            "lightweight CRM",
+            "CRM recommendations",
+            "CRM in Excel",
+            "Google Sheets CRM",
+            "Airtable for CRM",
+            "Notion for CRM",
+            "spreadsheet to track clients",
+            "managing leads in spreadsheet",
+        ],
+        
+        "tool_discovery": [
+            "tech stack for SDR",
+            "tools for cold outreach",
+            "sales stack",
+            "tools for freelancers",
+            "what tools do you use",
+            "BDR tech stack",
+            "solopreneur tools",
+            "sales tools recommendations",
+        ],
+        
+        # =================================================================
+        # COMPETITOR MONITORING
+        # =================================================================
+        
+        "competitor_mentions": [
+            "OpenPhone",
+            "Grasshopper",
+            "Google Voice",
+            "Dialpad",
+            "RingCentral",
+            "Aircall",
+            "JustCall",
+            "CloudTalk",
+            "Lusha",
+            "Apollo.io",
+            "Hunter.io",
+            "Clearbit",
+        ],
+        
+        "competitor_complaints": [
+            "Google Voice problems",
+            "Google Voice not working",
+            "OpenPhone alternative",
+            "Grasshopper issues",
+            "hate my phone system",
+            "RingCentral too expensive",
+            "Dialpad alternative",
+            "switching from Google Voice",
+        ],
+    })
+    
+    # Subreddits to monitor
+    SUBREDDITS: List[str] = field(default_factory=lambda: [
+        # Original
         "sales",
-        "SaasSales", 
         "Entrepreneur",
+        "smallbusiness",
         "freelance",
         "solopreneur",
-        "BusinessDevelopment",
+        "startups",
         "realtors",
         "recruiting",
         "CustomerSuccess",
-    ]
-    
-    # Twitter hashtags to monitor
-    TWITTER_HASHTAGS = [
-        "#SalesTwitter",
-        "#BDRLife",
-        "#SDRLife",
-        "#SalesTools",
-        "#Entrepreneur",
-    ]
+        # New additions
+        "SaaS",
+        "productivity",
+        "chrome_extensions",
+        "sidehustle",
+        "b2bsales",
+        "coldemail",
+        "outbound",
+    ])
     
     # Persona keywords for classification
-    PERSONA_KEYWORDS = {
-        "BDR": ["bdr", "business development", "cold calling", "prospect"],
-        "SDR": ["sdr", "sales development", "lead qualification", "inbound"],
-        "Sales Rep": ["account executive", "ae", "sales rep", "closing deals"],
-        "Solo Entrepreneur": ["solopreneur", "solo entrepreneur", "freelancer", "independent"],
-        "Customer Support Agent": ["customer support", "support agent", "helpdesk", "customer service"],
-        "Recruiter": ["recruiter", "talent acquisition", "hiring", "headhunter"],
-        "Real Estate Agent": ["real estate", "realtor", "property", "listings"],
-        "Freelance Consultant": ["consultant", "consulting", "freelance consultant"],
-    }
-    
-    # Priority scoring
-    PRIORITY_THRESHOLDS = {
-        "HIGH": {"min_score": 10, "min_engagement": 10},
-        "MEDIUM": {"min_score": 5, "min_engagement": 3},
-        "LOW": {"min_score": 0, "min_engagement": 0},
-    }
-
-# ============================================================================
-# REDDIT MONITOR
-# ============================================================================
-
-class RedditMonitor:
-    """Monitor Reddit for customer complaints"""
-    
-    def __init__(self, client_id: str, client_secret: str, user_agent: str):
-        """
-        Initialize Reddit monitor
+    PERSONA_KEYWORDS: Dict[str, List[str]] = field(default_factory=lambda: {
         
-        Args:
-            client_id: Reddit API client ID
-            client_secret: Reddit API client secret
-            user_agent: Reddit API user agent
-        """
+        # Tier 1 - Primary targets
+        "BDR": [
+            "bdr",
+            "business development",
+            "cold calling",
+            "outbound",
+            "lead gen",
+            "lead generation",
+            "prospecting calls",
+            "booking meetings",
+        ],
+        "SDR": [
+            "sdr",
+            "sales development",
+            "prospecting",
+            "qualifying leads",
+            "outreach",
+            "cold outreach",
+            "pipeline",
+        ],
+        "Solo Entrepreneur": [
+            "solopreneur",
+            "solo entrepreneur",
+            "one person business",
+            "bootstrapping",
+            "bootstrapped",
+            "indie founder",
+            "solo founder",
+            "running my own business",
+        ],
+        "Freelancer": [
+            "freelance",
+            "freelancer",
+            "independent contractor",
+            "consulting",
+            "consultant",
+            "self employed",
+            "1099",
+            "contract work",
+        ],
+        "Customer Support": [
+            "customer support",
+            "customer service",
+            "support agent",
+            "help desk",
+            "customer success",
+            "csm",
+            "account manager",
+        ],
+        
+        # Tier 2 - Secondary targets
+        "Sales Rep": [
+            "account executive",
+            "ae",
+            "closing deals",
+            "quota",
+            "sales rep",
+            "sales representative",
+            "inside sales",
+            "field sales",
+        ],
+        "Recruiter": [
+            "recruiter",
+            "recruiting",
+            "talent acquisition",
+            "headhunter",
+            "sourcing candidates",
+            "staffing",
+            "hiring manager",
+        ],
+        "Real Estate": [
+            "realtor",
+            "real estate agent",
+            "broker",
+            "property",
+            "listings",
+            "showing homes",
+            "real estate leads",
+        ],
+        "Small Business Owner": [
+            "small business owner",
+            "smb",
+            "local business",
+            "shop owner",
+            "running a business",
+            "my business",
+            "business owner",
+        ],
+        
+        # Tier 3 - Adjacent / opportunistic
+        "Agency Owner": [
+            "agency owner",
+            "marketing agency",
+            "digital agency",
+            "creative agency",
+            "agency life",
+            "client calls",
+        ],
+        "SaaS Founder": [
+            "saas founder",
+            "saas startup",
+            "building a saas",
+            "micro saas",
+            "b2b saas",
+        ],
+        "Side Hustler": [
+            "side hustle",
+            "side project",
+            "part time business",
+            "nights and weekends",
+            "making extra money",
+        ],
+    })
+    
+    # Priority thresholds
+    PRIORITY_THRESHOLDS: Dict[str, int] = field(default_factory=lambda: {
+        "HIGH": 10,
+        "MEDIUM": 5,
+        "LOW": 0,
+    })
+    
+    # Tier 1 personas (get priority boost)
+    TIER_1_PERSONAS: List[str] = field(default_factory=lambda: [
+        "BDR",
+        "SDR",
+        "Solo Entrepreneur",
+        "Freelancer",
+        "Customer Support",
+        "Small Business Owner",
+    ])
+    
+    # Request delay (seconds) - be respectful to Reddit
+    REQUEST_DELAY: float = 2.0
+    
+    # Maximum posts to fetch per feed
+    MAX_POSTS_PER_FEED: int = 25
+    
+    # Only include posts from last N days
+    DAYS_BACK: int = 30
+
+
+# =============================================================================
+# RSS FEED PARSER
+# =============================================================================
+
+class RedditRSSMonitor:
+    """Monitors Reddit via RSS feeds - no API authentication required."""
+    
+    def __init__(self, config: Config):
+        self.config = config
+        self.session_headers = {
+            'User-Agent': 'MDLMN-Research-Bot/1.0 (RSS Reader for market research)'
+        }
+    
+    def build_search_url(self, subreddit: str, query: str) -> str:
+        """Build RSS search URL for a subreddit."""
+        encoded_query = quote_plus(query)
+        return f"{self.config.REDDIT_BASE}/r/{subreddit}/search.rss?q={encoded_query}&restrict_sr=on&sort=new&t=week"
+    
+    def build_new_posts_url(self, subreddit: str) -> str:
+        """Build RSS URL for new posts in a subreddit."""
+        return f"{self.config.REDDIT_BASE}/r/{subreddit}/new/.rss"
+    
+    def parse_feed(self, url: str) -> List[Dict]:
+        """Parse an RSS feed and return structured post data."""
+        posts = []
+        
         try:
-            import praw
-            self.reddit = praw.Reddit(
-                client_id=client_id,
-                client_secret=client_secret,
-                user_agent=user_agent
-            )
-            self.enabled = True
-        except ImportError:
-            print("⚠️  PRAW not installed. Reddit monitoring disabled.")
-            print("   Install with: pip install praw")
-            self.enabled = False
-        except Exception as e:
-            print(f"⚠️  Reddit setup failed: {e}")
-            self.enabled = False
-    
-    def search_subreddit(self, subreddit_name: str, query: str, days_back: int = 1) -> List[Dict]:
-        """
-        Search a subreddit for posts matching query
-        
-        Args:
-            subreddit_name: Name of subreddit (without r/)
-            query: Search query
-            days_back: How many days back to search
+            # Add delay to be respectful
+            time.sleep(self.config.REQUEST_DELAY)
             
-        Returns:
-            List of matching posts with metadata
-        """
-        if not self.enabled:
-            return []
-        
-        results = []
-        subreddit = self.reddit.subreddit(subreddit_name)
-        cutoff_time = datetime.now() - timedelta(days=days_back)
-        
-        try:
-            for submission in subreddit.search(query, time_filter='day', limit=10):
-                created_date = datetime.fromtimestamp(submission.created_utc)
+            # Try using requests first for better control over headers
+            try:
+                import requests
+                response = requests.get(url, headers={
+                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                }, timeout=10)
                 
-                if created_date < cutoff_time:
-                    continue
-                
-                results.append({
-                    'platform': 'Reddit',
-                    'community': f'r/{subreddit_name}',
-                    'url': f'https://reddit.com{submission.permalink}',
-                    'title': submission.title,
-                    'text': submission.selftext[:500],  # First 500 chars
-                    'author': str(submission.author),
-                    'score': submission.score,
-                    'num_comments': submission.num_comments,
-                    'created_date': created_date,
+                if response.status_code == 200:
+                    feed = feedparser.parse(response.content)
+                else:
+                    print(f"   HTTP {response.status_code} for {url}")
+                    return posts
+            except ImportError:
+                # Fallback to feedparser with headers
+                feed = feedparser.parse(url, request_headers={
+                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
                 })
-        except Exception as e:
-            print(f"Error searching r/{subreddit_name}: {e}")
-        
-        return results
-    
-    def monitor_all(self, search_terms: Dict[str, List[str]], subreddits: List[str]) -> List[Dict]:
-        """
-        Monitor all configured subreddits
-        
-        Args:
-            search_terms: Dictionary of pain point categories to search terms
-            subreddits: List of subreddit names to search
             
-        Returns:
-            All findings with pain point categories
-        """
-        all_findings = []
+            # Check for errors but don't fail completely
+            if feed.bozo and not feed.entries:
+                # Only warn if we got no entries
+                return posts
+            
+            for entry in feed.entries[:self.config.MAX_POSTS_PER_FEED]:
+                post = self._parse_entry(entry)
+                if post and self._is_recent(post):
+                    posts.append(post)
+                    
+        except Exception as e:
+            print(f"  Error parsing feed: {e}")
         
-        for subreddit in subreddits:
-            for pain_point, terms in search_terms.items():
-                for term in terms:
-                    results = self.search_subreddit(subreddit, term)
-                    for result in results:
-                        result['pain_point'] = pain_point
-                        all_findings.append(result)
-        
-        return all_findings
-
-# ============================================================================
-# TWITTER MONITOR
-# ============================================================================
-
-class TwitterMonitor:
-    """Monitor Twitter/X for customer complaints"""
+        return posts
     
-    def __init__(self, bearer_token: str):
-        """
-        Initialize Twitter monitor
-        
-        Args:
-            bearer_token: Twitter API v2 bearer token
-        """
+    def _parse_entry(self, entry) -> Optional[Dict]:
+        """Parse a single RSS entry into structured data."""
         try:
-            import tweepy
-            self.client = tweepy.Client(bearer_token=bearer_token)
-            self.enabled = True
-        except ImportError:
-            print("⚠️  Tweepy not installed. Twitter monitoring disabled.")
-            print("   Install with: pip install tweepy")
-            self.enabled = False
+            # Extract basic info
+            title = entry.get('title', '')
+            link = entry.get('link', '')
+            
+            # Extract content (may be in different fields)
+            content = ''
+            if hasattr(entry, 'content') and entry.content:
+                content = entry.content[0].get('value', '')
+            elif hasattr(entry, 'summary'):
+                content = entry.summary
+            
+            # Clean HTML from content
+            content = self._clean_html(content)
+            
+            # Extract author
+            author = entry.get('author', entry.get('author_detail', {}).get('name', 'unknown'))
+            if author.startswith('/u/'):
+                author = author[3:]
+            
+            # Parse date
+            published = entry.get('published_parsed') or entry.get('updated_parsed')
+            if published:
+                created_date = datetime(*published[:6])
+            else:
+                created_date = datetime.now()
+            
+            # Extract score and comments from content (Reddit includes this in RSS)
+            score = self._extract_score(content)
+            num_comments = self._extract_comments(content, link)
+            
+            # Extract subreddit from link
+            subreddit = self._extract_subreddit(link)
+            
+            return {
+                'platform': 'Reddit (RSS)',
+                'subreddit': subreddit,
+                'title': title,
+                'text': content,
+                'url': link,
+                'author': author,
+                'score': score,
+                'num_comments': num_comments,
+                'created_date': created_date,
+            }
+            
         except Exception as e:
-            print(f"⚠️  Twitter setup failed: {e}")
-            self.enabled = False
+            print(f"  Error parsing entry: {e}")
+            return None
     
-    def search_tweets(self, query: str, max_results: int = 10) -> List[Dict]:
-        """
-        Search tweets matching query
-        
-        Args:
-            query: Search query
-            max_results: Maximum tweets to return
-            
-        Returns:
-            List of matching tweets with metadata
-        """
-        if not self.enabled:
-            return []
-        
-        results = []
-        
-        try:
-            tweets = self.client.search_recent_tweets(
-                query=query,
-                max_results=max_results,
-                tweet_fields=['created_at', 'public_metrics', 'author_id']
-            )
-            
-            if tweets.data:
-                for tweet in tweets.data:
-                    results.append({
-                        'platform': 'Twitter',
-                        'community': 'General',
-                        'url': f'https://twitter.com/user/status/{tweet.id}',
-                        'text': tweet.text[:500],
-                        'author': str(tweet.author_id),
-                        'likes': tweet.public_metrics['like_count'],
-                        'retweets': tweet.public_metrics['retweet_count'],
-                        'replies': tweet.public_metrics['reply_count'],
-                        'created_date': tweet.created_at,
-                    })
-        except Exception as e:
-            print(f"Error searching Twitter: {e}")
-        
-        return results
+    def _clean_html(self, text: str) -> str:
+        """Remove HTML tags and decode entities."""
+        # Decode HTML entities
+        text = html.unescape(text)
+        # Remove HTML tags
+        text = re.sub(r'<[^>]+>', ' ', text)
+        # Clean up whitespace
+        text = re.sub(r'\s+', ' ', text).strip()
+        return text
     
-    def monitor_all(self, search_terms: Dict[str, List[str]]) -> List[Dict]:
-        """
-        Monitor Twitter with all search terms
+    def _extract_score(self, content: str) -> int:
+        """Extract score/upvotes from RSS content."""
+        # Reddit RSS sometimes includes "submitted by X with Y points"
+        match = re.search(r'(\d+)\s*points?', content, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+        return 0
+    
+    def _extract_comments(self, content: str, url: str) -> int:
+        """Extract comment count from RSS content or URL."""
+        # Try to find in content
+        match = re.search(r'(\d+)\s*comments?', content, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+        return 0
+    
+    def _extract_subreddit(self, url: str) -> str:
+        """Extract subreddit name from URL."""
+        match = re.search(r'/r/([^/]+)', url)
+        if match:
+            return match.group(1)
+        return 'unknown'
+    
+    def _is_recent(self, post: Dict) -> bool:
+        """Check if post is within the configured time window."""
+        cutoff = datetime.now() - timedelta(days=self.config.DAYS_BACK)
+        return post['created_date'] > cutoff
+    
+    def search_subreddit(self, subreddit: str, query: str) -> List[Dict]:
+        """Search a specific subreddit for posts matching a query."""
+        url = self.build_search_url(subreddit, query)
+        print(f"  Searching r/{subreddit} for '{query}'...")
+        return self.parse_feed(url)
+    
+    def monitor_all(self) -> List[Dict]:
+        """Monitor all configured subreddits with all search terms."""
+        all_posts = []
+        seen_urls = set()
         
-        Args:
-            search_terms: Dictionary of pain point categories to search terms
-            
-        Returns:
-            All findings with pain point categories
-        """
-        all_findings = []
+        print("\n" + "="*60)
+        print("MDLMN RSS MONITORING AGENT")
+        print("="*60)
+        print(f"Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"Subreddits: {len(self.config.SUBREDDITS)}")
+        print(f"Search categories: {len(self.config.SEARCH_TERMS)}")
+        print("="*60 + "\n")
         
-        for pain_point, terms in search_terms.items():
+        # Flatten search terms for local filtering
+        all_search_terms = []
+        term_to_category = {}
+        for category, terms in self.config.SEARCH_TERMS.items():
             for term in terms:
-                results = self.search_tweets(term)
-                for result in results:
-                    result['pain_point'] = pain_point
-                    all_findings.append(result)
+                all_search_terms.append(term.lower())
+                term_to_category[term.lower()] = category
         
-        return all_findings
+        for subreddit in self.config.SUBREDDITS:
+            print(f"\n📍 Fetching r/{subreddit}...")
+            
+            # Get new posts from subreddit
+            url = self.build_new_posts_url(subreddit)
+            posts = self.parse_feed(url)
+            print(f"   Found {len(posts)} recent posts")
+            
+            # Filter posts that match our search terms
+            for post in posts:
+                if post['url'] in seen_urls:
+                    continue
+                    
+                combined_text = f"{post['title']} {post['text']}".lower()
+                
+                # Check if post matches any search term
+                for term in all_search_terms:
+                    # Check for term or individual words from term
+                    term_words = term.split()
+                    if term in combined_text or all(word in combined_text for word in term_words):
+                        post['search_term'] = term
+                        post['pain_category'] = term_to_category[term]
+                        all_posts.append(post)
+                        seen_urls.add(post['url'])
+                        print(f"   ✓ Match: '{term}' in '{post['title'][:50]}...'")
+                        break  # Only match once per post
+        
+        print(f"\n✅ Monitoring complete. Found {len(all_posts)} matching posts.")
+        return all_posts
 
-# ============================================================================
-# CLASSIFIER
-# ============================================================================
+
+# =============================================================================
+# COMPLAINT CLASSIFIER
+# =============================================================================
 
 class ComplaintClassifier:
-    """Classify complaints by persona and priority"""
+    """Classifies and scores complaints by persona and priority."""
     
-    @staticmethod
-    def identify_persona(text: str, persona_keywords: Dict[str, List[str]]) -> str:
-        """
-        Identify persona from text based on keywords
-        
-        Args:
-            text: Text to analyze
-            persona_keywords: Dictionary of personas to keywords
-            
-        Returns:
-            Most likely persona or "Unknown"
-        """
+    def __init__(self, config: Config):
+        self.config = config
+    
+    def identify_persona(self, text: str) -> str:
+        """Identify the most likely persona based on text content."""
         text_lower = text.lower()
         
-        for persona, keywords in persona_keywords.items():
+        for persona, keywords in self.config.PERSONA_KEYWORDS.items():
             for keyword in keywords:
-                if keyword in text_lower:
+                if keyword.lower() in text_lower:
                     return persona
         
         return "Unknown"
     
-    @staticmethod
-    def calculate_priority(engagement: Dict, persona: str) -> str:
-        """
-        Calculate priority based on engagement and persona
+    def calculate_priority(self, score: int, num_comments: int, persona: str, category: str = "") -> str:
+        """Calculate priority based on persona, category, and engagement."""
+        base_score = 0
         
-        Args:
-            engagement: Dictionary with engagement metrics
-            persona: Identified persona
-            
-        Returns:
-            Priority level (HIGH/MEDIUM/LOW)
-        """
-        # Calculate engagement score
-        score = 0
+        # Persona boost
+        if persona in self.config.TIER_1_PERSONAS:
+            base_score += 5
+        elif persona != "Unknown":
+            base_score += 2
         
-        # Reddit
-        if 'score' in engagement:
-            score += engagement['score']
-        if 'num_comments' in engagement:
-            score += engagement['num_comments'] * 2
+        # Category boost (high-intent categories)
+        high_intent_categories = [
+            "competitor_complaints",
+            "competitor_mentions",
+            "browser_calling",
+            "chrome_extensions",
+            "privacy_boundaries",
+        ]
+        medium_intent_categories = [
+            "lightweight_crm",
+            "tool_discovery",
+            "workflow_friction",
+            "professionalism",
+        ]
         
-        # Twitter
-        if 'likes' in engagement:
-            score += engagement['likes']
-        if 'retweets' in engagement:
-            score += engagement['retweets'] * 3
-        if 'replies' in engagement:
-            score += engagement['replies'] * 2
+        if category in high_intent_categories:
+            base_score += 4
+        elif category in medium_intent_categories:
+            base_score += 2
         
-        # Boost for Tier 1 personas
-        tier_1_personas = ["BDR", "SDR", "Solo Entrepreneur", "Customer Support Agent", "Freelance Consultant"]
-        if persona in tier_1_personas:
-            score *= 1.5
+        # Engagement boost (if available from RSS)
+        base_score += score + (num_comments * 2)
         
         # Determine priority
-        if score >= Config.PRIORITY_THRESHOLDS["HIGH"]["min_score"]:
+        if base_score >= 6:
             return "HIGH"
-        elif score >= Config.PRIORITY_THRESHOLDS["MEDIUM"]["min_score"]:
+        elif base_score >= 3:
             return "MEDIUM"
-        else:
-            return "LOW"
+        return "LOW"
     
-    @staticmethod
-    def extract_complaint(text: str, max_length: int = 200) -> str:
-        """
-        Extract the main complaint from text
-        
-        Args:
-            text: Full text
-            max_length: Maximum length of extracted complaint
-            
-        Returns:
-            Cleaned complaint text
-        """
+    def extract_complaint(self, text: str, max_length: int = 200) -> str:
+        """Extract and clean the complaint text."""
         # Remove URLs
         text = re.sub(r'http\S+', '', text)
-        
-        # Remove excessive whitespace
-        text = ' '.join(text.split())
-        
+        # Clean whitespace
+        text = re.sub(r'\s+', ' ', text).strip()
         # Truncate if needed
         if len(text) > max_length:
             text = text[:max_length] + "..."
-        
         return text
+    
+    def classify(self, post: Dict) -> Dict:
+        """Classify a post and add metadata."""
+        combined_text = f"{post['title']} {post['text']}"
+        
+        post['persona'] = self.identify_persona(combined_text)
+        post['priority'] = self.calculate_priority(
+            post['score'], 
+            post['num_comments'], 
+            post['persona'],
+            post.get('pain_category', '')
+        )
+        post['complaint_summary'] = self.extract_complaint(combined_text)
+        post['engagement_score'] = post['score'] + (post['num_comments'] * 2)
+        
+        return post
 
-# ============================================================================
+
+# =============================================================================
 # EXCEL LOGGER
-# ============================================================================
+# =============================================================================
 
 class ExcelLogger:
-    """Log findings to Excel tracker"""
+    """Logs findings to Excel with formatting."""
     
     def __init__(self, filepath: str):
-        """
-        Initialize Excel logger
-        
-        Args:
-            filepath: Path to Excel tracker file
-        """
         self.filepath = filepath
-        
-        if not os.path.exists(filepath):
-            raise FileNotFoundError(f"Tracker file not found: {filepath}")
-        
-        self.wb = openpyxl.load_workbook(filepath)
-        self.ws = self.wb['Tracking Log']
+        self.workbook = None
+        self.worksheet = None
+        self.existing_urls = set()
     
-    def add_finding(self, finding: Dict):
-        """
-        Add a finding to the tracking log
+    def initialize(self):
+        """Initialize or load the Excel workbook."""
+        if not EXCEL_AVAILABLE:
+            print("Excel logging disabled (openpyxl not installed)")
+            return False
+            
+        if os.path.exists(self.filepath):
+            try:
+                self.workbook = load_workbook(self.filepath)
+                # Try to get existing sheet or create new one
+                if "RSS Findings" in self.workbook.sheetnames:
+                    self.worksheet = self.workbook["RSS Findings"]
+                    # Load existing URLs for deduplication
+                    self._load_existing_urls()
+                else:
+                    self.worksheet = self.workbook.create_sheet("RSS Findings")
+                    self._setup_headers()
+            except Exception as e:
+                print(f"Error loading workbook: {e}")
+                self._create_new_workbook()
+        else:
+            self._create_new_workbook()
         
-        Args:
-            finding: Dictionary with finding data
-        """
+        return True
+    
+    def _load_existing_urls(self):
+        """Load existing URLs from spreadsheet for deduplication."""
+        self.existing_urls = set()
+        if not self.worksheet:
+            return
+        
+        # URL is in column 4 (D)
+        for row in range(2, self.worksheet.max_row + 1):  # Skip header row
+            url = self.worksheet.cell(row=row, column=4).value
+            if url:
+                self.existing_urls.add(url)
+        
+        print(f"📋 Loaded {len(self.existing_urls)} existing URLs for deduplication")
+    
+    def is_duplicate(self, url: str) -> bool:
+        """Check if a URL already exists in the spreadsheet."""
+        return url in self.existing_urls
+    
+    def _create_new_workbook(self):
+        """Create a new workbook with headers."""
+        self.workbook = Workbook()
+        self.worksheet = self.workbook.active
+        self.worksheet.title = "RSS Findings"
+        self._setup_headers()
+    
+    def _setup_headers(self):
+        """Set up column headers with formatting."""
+        headers = [
+            "Date Found", "Platform", "Subreddit", "URL", "Pain Category",
+            "Search Term", "Title", "Complaint Summary", "Persona", "Priority",
+            "Score", "Comments", "Engagement", "Author", "Post Date", "Status"
+        ]
+        
+        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+        
+        for col, header in enumerate(headers, 1):
+            cell = self.worksheet.cell(row=1, column=col, value=header)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center')
+        
+        # Set column widths
+        widths = [12, 14, 12, 50, 18, 25, 50, 60, 18, 10, 8, 10, 12, 15, 12, 12]
+        for col, width in enumerate(widths, 1):
+            self.worksheet.column_dimensions[chr(64 + col) if col <= 26 else f"A{chr(64 + col - 26)}"].width = width
+    
+    def add_finding(self, finding: Dict) -> bool:
+        """Add a finding to the Excel sheet. Returns True if added, False if duplicate."""
+        if not self.worksheet:
+            return False
+        
+        # Check for duplicate
+        url = finding.get('url', '')
+        if self.is_duplicate(url):
+            return False
+        
         # Find next empty row
-        next_row = self.ws.max_row + 1
-        
-        # Border style
-        border = Border(
-            left=Side(style='thin'),
-            right=Side(style='thin'),
-            top=Side(style='thin'),
-            bottom=Side(style='thin')
-        )
+        next_row = self.worksheet.max_row + 1
         
         # Prepare data
-        data = [
-            datetime.now().strftime("%Y-%m-%d"),  # Date Found
-            finding.get('platform', ''),  # Source Platform
-            finding.get('community', ''),  # Community/Group
-            finding.get('url', ''),  # URL
-            finding.get('pain_point', ''),  # Pain Point Category
-            finding.get('complaint', ''),  # Specific Complaint
-            finding.get('persona', 'Unknown'),  # Persona
-            finding.get('priority', 'LOW'),  # Priority
-            finding.get('engagement_summary', ''),  # Engagement Potential
-            finding.get('author', ''),  # Username
-            'Saved',  # Status
-            'Auto-discovered by monitoring agent'  # Notes
+        row_data = [
+            datetime.now().strftime("%Y-%m-%d"),
+            finding.get('platform', 'Reddit (RSS)'),
+            finding.get('subreddit', ''),
+            url,
+            finding.get('pain_category', ''),
+            finding.get('search_term', ''),
+            finding.get('title', '')[:100],
+            finding.get('complaint_summary', ''),
+            finding.get('persona', 'Unknown'),
+            finding.get('priority', 'LOW'),
+            finding.get('score', 0),
+            finding.get('num_comments', 0),
+            finding.get('engagement_score', 0),
+            finding.get('author', ''),
+            finding.get('created_date', datetime.now()).strftime("%Y-%m-%d"),
+            "New",
         ]
         
         # Write data
-        for col, value in enumerate(data, 1):
-            cell = self.ws.cell(row=next_row, column=col, value=value)
-            cell.border = border
-            cell.alignment = Alignment(vertical='top', wrap_text=True)
+        for col, value in enumerate(row_data, 1):
+            cell = self.worksheet.cell(row=next_row, column=col, value=value)
+            
+            # Color code priority
+            if col == 10:  # Priority column
+                if value == "HIGH":
+                    cell.fill = PatternFill(start_color="FF6B6B", end_color="FF6B6B", fill_type="solid")
+                elif value == "MEDIUM":
+                    cell.fill = PatternFill(start_color="FFE66D", end_color="FFE66D", fill_type="solid")
+                else:
+                    cell.fill = PatternFill(start_color="95E1D3", end_color="95E1D3", fill_type="solid")
+        
+        # Add to existing URLs set to prevent duplicates within same run
+        self.existing_urls.add(url)
+        return True
     
     def save(self):
-        """Save the workbook"""
-        self.wb.save(self.filepath)
-        self.wb.close()
+        """Save the workbook."""
+        if self.workbook:
+            try:
+                self.workbook.save(self.filepath)
+                print(f"✅ Saved to {self.filepath}")
+            except Exception as e:
+                print(f"Error saving workbook: {e}")
 
-# ============================================================================
-# MONITORING AGENT
-# ============================================================================
 
-class MonitoringAgent:
-    """Main monitoring agent orchestrator"""
+# =============================================================================
+# GOOGLE SHEETS LOGGER
+# =============================================================================
+
+class GoogleSheetsLogger:
+    """Logs findings to Google Sheets with deduplication."""
     
-    def __init__(self):
-        """Initialize monitoring agent"""
-        self.config = Config()
-        self.classifier = ComplaintClassifier()
-        
-        # Initialize monitors (will check for credentials)
-        self.reddit = self._init_reddit()
-        self.twitter = self._init_twitter()
+    def __init__(self, spreadsheet_name: str, service_account_file: str = "service_account.json"):
+        self.spreadsheet_name = spreadsheet_name
+        self.service_account_file = service_account_file
+        self.worksheet_name = "RSS Findings"
+        self.gc = None
+        self.spreadsheet = None
+        self.worksheet = None
+        self.existing_urls = set()
     
-    def _init_reddit(self) -> Optional[RedditMonitor]:
-        """Initialize Reddit monitor if credentials available"""
-        client_id = os.getenv('REDDIT_CLIENT_ID')
-        client_secret = os.getenv('REDDIT_CLIENT_SECRET')
-        user_agent = os.getenv('REDDIT_USER_AGENT', 'MDLMN Monitor v1.0')
+    def initialize(self) -> bool:
+        """Initialize connection to Google Sheets."""
+        if not GSHEETS_AVAILABLE:
+            print("❌ Google Sheets logging disabled (gspread not installed)")
+            print("   Install with: pip install gspread")
+            return False
         
-        if client_id and client_secret:
-            return RedditMonitor(client_id, client_secret, user_agent)
-        else:
-            print("⚠️  Reddit credentials not found in environment variables")
-            return None
+        # Authenticate
+        if not self._authenticate():
+            return False
+        
+        # Get or create spreadsheet
+        if not self._get_spreadsheet():
+            return False
+        
+        # Get or create worksheet
+        if not self._get_worksheet():
+            return False
+        
+        # Load existing URLs for deduplication
+        self._load_existing_urls()
+        
+        return True
     
-    def _init_twitter(self) -> Optional[TwitterMonitor]:
-        """Initialize Twitter monitor if credentials available"""
-        bearer_token = os.getenv('TWITTER_BEARER_TOKEN')
+    def _authenticate(self) -> bool:
+        """Authenticate with Google using service account."""
+        if not os.path.exists(self.service_account_file):
+            print(f"❌ Service account file not found: {self.service_account_file}")
+            return False
         
-        if bearer_token:
-            return TwitterMonitor(bearer_token)
-        else:
-            print("⚠️  Twitter credentials not found in environment variables")
-            return None
+        try:
+            self.gc = gspread.service_account(filename=self.service_account_file)
+            print("✅ Authenticated with Google Sheets")
+            return True
+        except Exception as e:
+            print(f"❌ Authentication failed: {e}")
+            return False
     
-    def process_finding(self, finding: Dict) -> Dict:
-        """
-        Process a raw finding and enrich with classification
-        
-        Args:
-            finding: Raw finding from monitor
-            
-        Returns:
-            Enriched finding with persona, priority, etc.
-        """
-        # Combine text fields for analysis
-        full_text = finding.get('title', '') + ' ' + finding.get('text', '')
-        
-        # Identify persona
-        persona = self.classifier.identify_persona(full_text, self.config.PERSONA_KEYWORDS)
-        
-        # Extract clean complaint
-        complaint = self.classifier.extract_complaint(full_text)
-        
-        # Calculate engagement summary
-        engagement_parts = []
-        if 'score' in finding:
-            engagement_parts.append(f"{finding['score']} upvotes")
-        if 'num_comments' in finding:
-            engagement_parts.append(f"{finding['num_comments']} comments")
-        if 'likes' in finding:
-            engagement_parts.append(f"{finding['likes']} likes")
-        if 'retweets' in finding:
-            engagement_parts.append(f"{finding['retweets']} retweets")
-        
-        engagement_summary = ", ".join(engagement_parts)
-        
-        # Calculate priority
-        priority = self.classifier.calculate_priority(finding, persona)
-        
-        # Enrich finding
-        finding.update({
-            'persona': persona,
-            'complaint': complaint,
-            'engagement_summary': engagement_summary,
-            'priority': priority,
-        })
-        
-        return finding
+    def _get_spreadsheet(self) -> bool:
+        """Get existing spreadsheet."""
+        try:
+            self.spreadsheet = self.gc.open(self.spreadsheet_name)
+            print(f"✅ Connected to spreadsheet: '{self.spreadsheet_name}'")
+            return True
+        except SpreadsheetNotFound:
+            print(f"❌ Spreadsheet not found: '{self.spreadsheet_name}'")
+            print("   Please create it in Google Sheets and share with service account.")
+            return False
+        except Exception as e:
+            print(f"❌ Error accessing spreadsheet: {e}")
+            return False
     
-    def run_daily_check(self) -> Dict:
-        """
-        Run daily monitoring check across all sources
-        
-        Returns:
-            Summary of findings
-        """
-        print("🔍 Starting daily monitoring check...")
-        print(f"⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        
-        all_findings = []
-        
-        # Reddit monitoring
-        if self.reddit and self.reddit.enabled:
-            print("📱 Monitoring Reddit...")
-            reddit_findings = self.reddit.monitor_all(
-                self.config.SEARCH_TERMS,
-                self.config.REDDIT_SUBREDDITS
-            )
-            all_findings.extend(reddit_findings)
-            print(f"   Found {len(reddit_findings)} potential complaints\n")
-        
-        # Twitter monitoring
-        if self.twitter and self.twitter.enabled:
-            print("🐦 Monitoring Twitter...")
-            twitter_findings = self.twitter.monitor_all(self.config.SEARCH_TERMS)
-            all_findings.extend(twitter_findings)
-            print(f"   Found {len(twitter_findings)} potential complaints\n")
-        
-        # Process and classify findings
-        print("🤖 Processing and classifying findings...")
-        processed_findings = [self.process_finding(f) for f in all_findings]
-        
-        # Filter for quality (only keep findings with engagement)
-        quality_findings = [
-            f for f in processed_findings 
-            if f.get('priority') in ['HIGH', 'MEDIUM']
+    def _get_worksheet(self) -> bool:
+        """Get or create worksheet."""
+        try:
+            self.worksheet = self.spreadsheet.worksheet(self.worksheet_name)
+            print(f"✅ Found worksheet: '{self.worksheet_name}'")
+            return True
+        except WorksheetNotFound:
+            print(f"   Creating worksheet: '{self.worksheet_name}'...")
+            try:
+                self.worksheet = self.spreadsheet.add_worksheet(
+                    title=self.worksheet_name, 
+                    rows=1000, 
+                    cols=20
+                )
+                self._setup_headers()
+                print(f"✅ Created worksheet: '{self.worksheet_name}'")
+                return True
+            except Exception as e:
+                print(f"❌ Failed to create worksheet: {e}")
+                return False
+    
+    def _setup_headers(self):
+        """Set up column headers."""
+        headers = [
+            "Date Found", "Platform", "Subreddit", "URL", "Pain Category",
+            "Search Term", "Title", "Complaint Summary", "Persona", "Priority",
+            "Score", "Comments", "Engagement", "Author", "Post Date", "Status"
         ]
         
-        print(f"   {len(quality_findings)} high/medium priority findings\n")
+        self.worksheet.update('A1:P1', [headers])
+        
+        # Format header row
+        self.worksheet.format('A1:P1', {
+            'textFormat': {'bold': True},
+            'backgroundColor': {'red': 0.2, 'green': 0.4, 'blue': 0.6},
+            'horizontalAlignment': 'CENTER'
+        })
+    
+    def _load_existing_urls(self):
+        """Load existing URLs for deduplication."""
+        self.existing_urls = set()
+        try:
+            # Get all values from column D (URL column)
+            url_column = self.worksheet.col_values(4)
+            # Skip header row
+            self.existing_urls = set(url_column[1:]) if len(url_column) > 1 else set()
+            print(f"📋 Loaded {len(self.existing_urls)} existing URLs for deduplication")
+        except Exception as e:
+            print(f"⚠️  Failed to load existing URLs: {e}")
+    
+    def is_duplicate(self, url: str) -> bool:
+        """Check if URL already exists."""
+        return url in self.existing_urls
+    
+    def add_finding(self, finding: Dict) -> bool:
+        """Add a finding to Google Sheets. Returns True if added, False if duplicate."""
+        if not self.worksheet:
+            return False
+        
+        # Check for duplicate
+        url = finding.get('url', '')
+        if self.is_duplicate(url):
+            return False
+        
+        # Prepare row data
+        row_data = [
+            datetime.now().strftime("%Y-%m-%d"),
+            finding.get('platform', 'Reddit (RSS)'),
+            finding.get('subreddit', ''),
+            url,
+            finding.get('pain_category', ''),
+            finding.get('search_term', ''),
+            finding.get('title', '')[:100],
+            finding.get('complaint_summary', ''),
+            finding.get('persona', 'Unknown'),
+            finding.get('priority', 'LOW'),
+            str(finding.get('score', 0)),
+            str(finding.get('num_comments', 0)),
+            str(finding.get('engagement_score', 0)),
+            finding.get('author', ''),
+            finding.get('created_date', datetime.now()).strftime("%Y-%m-%d"),
+            "New",
+        ]
+        
+        try:
+            self.worksheet.append_row(row_data, value_input_option='USER_ENTERED')
+            # Add to existing URLs to prevent duplicates within same run
+            self.existing_urls.add(url)
+            return True
+        except Exception as e:
+            print(f"⚠️  Failed to add row: {e}")
+            return False
+    
+    def save(self):
+        """No-op for Google Sheets (auto-saves). Just print confirmation."""
+        print(f"✅ Saved to Google Sheets: '{self.spreadsheet_name}'")
+
+
+# =============================================================================
+# MONITORING AGENT (ORCHESTRATOR)
+# =============================================================================
+
+class RSSMonitoringAgent:
+    """Main orchestrator for the RSS monitoring process."""
+    
+    def __init__(self, config: Config = None):
+        self.config = config or Config()
+        self.monitor = RedditRSSMonitor(self.config)
+        self.classifier = ComplaintClassifier(self.config)
+    
+    def run_daily_check(self) -> Dict:
+        """Run the daily monitoring check."""
+        print("\n" + "🚀 " + "="*56 + " 🚀")
+        print("   MDLMN RSS MONITORING AGENT - DAILY CHECK")
+        print("🚀 " + "="*56 + " 🚀\n")
+        
+        # Monitor all sources
+        raw_findings = self.monitor.monitor_all()
+        
+        # Classify findings
+        print("\n📊 Classifying findings...")
+        classified_findings = []
+        for finding in raw_findings:
+            classified = self.classifier.classify(finding)
+            classified_findings.append(classified)
+        
+        # Filter for quality (HIGH and MEDIUM only for report)
+        quality_findings = [f for f in classified_findings if f['priority'] in ['HIGH', 'MEDIUM']]
+        
+        # Sort by engagement
+        quality_findings.sort(key=lambda x: x['engagement_score'], reverse=True)
+        
+        # Log to spreadsheet (Google Sheets or Excel)
+        print("\n📝 Logging to spreadsheet...")
+        new_count = 0
+        duplicate_count = 0
+        
+        # Try Google Sheets first if configured
+        if self.config.USE_GOOGLE_SHEETS and GSHEETS_AVAILABLE:
+            print("   Using Google Sheets...")
+            logger = GoogleSheetsLogger(
+                self.config.GOOGLE_SHEETS_NAME,
+                self.config.SERVICE_ACCOUNT_FILE
+            )
+            if logger.initialize():
+                for finding in classified_findings:
+                    if logger.add_finding(finding):
+                        new_count += 1
+                    else:
+                        duplicate_count += 1
+                logger.save()
+                print(f"   ✅ Added {new_count} new findings")
+                print(f"   ⏭️  Skipped {duplicate_count} duplicates")
+            else:
+                print("   ⚠️  Google Sheets failed, falling back to Excel...")
+                self.config.USE_GOOGLE_SHEETS = False
+        
+        # Fall back to Excel if Google Sheets not available/configured
+        if not self.config.USE_GOOGLE_SHEETS or not GSHEETS_AVAILABLE:
+            if EXCEL_AVAILABLE:
+                print("   Using Excel...")
+                logger = ExcelLogger(self.config.TRACKER_FILE)
+                if logger.initialize():
+                    for finding in classified_findings:
+                        if logger.add_finding(finding):
+                            new_count += 1
+                        else:
+                            duplicate_count += 1
+                    logger.save()
+                    print(f"   ✅ Added {new_count} new findings")
+                    print(f"   ⏭️  Skipped {duplicate_count} duplicates")
+            else:
+                print("   ❌ No logging available (install gspread or openpyxl)")
         
         # Generate summary
         summary = {
-            'date': datetime.now().strftime('%Y-%m-%d'),
-            'total_found': len(all_findings),
-            'quality_findings': len(quality_findings),
-            'high_priority': len([f for f in quality_findings if f['priority'] == 'HIGH']),
-            'medium_priority': len([f for f in quality_findings if f['priority'] == 'MEDIUM']),
-            'findings': quality_findings,
+            'total': len(classified_findings),
+            'new': new_count,
+            'duplicates': duplicate_count,
+            'high': len([f for f in classified_findings if f['priority'] == 'HIGH']),
+            'medium': len([f for f in classified_findings if f['priority'] == 'MEDIUM']),
+            'low': len([f for f in classified_findings if f['priority'] == 'LOW']),
+            'top_findings': quality_findings[:10],
+            'by_subreddit': self._count_by_field(classified_findings, 'subreddit'),
+            'by_persona': self._count_by_field(classified_findings, 'persona'),
+            'by_category': self._count_by_field(classified_findings, 'pain_category'),
         }
+        
+        # Generate report
+        self._generate_report(summary)
         
         return summary
     
-    def log_to_excel(self, findings: List[Dict], filepath: str):
-        """
-        Log findings to Excel tracker
-        
-        Args:
-            findings: List of processed findings
-            filepath: Path to Excel tracker file
-        """
-        if not findings:
-            print("No findings to log")
-            return
-        
-        print(f"📊 Logging {len(findings)} findings to Excel...")
-        
-        try:
-            logger = ExcelLogger(filepath)
-            
-            for finding in findings:
-                logger.add_finding(finding)
-            
-            logger.save()
-            print("   ✅ Successfully logged to Excel\n")
-        except Exception as e:
-            print(f"   ❌ Error logging to Excel: {e}\n")
+    def _count_by_field(self, findings: List[Dict], field: str) -> Dict[str, int]:
+        """Count findings by a specific field."""
+        counts = {}
+        for finding in findings:
+            value = finding.get(field, 'Unknown')
+            counts[value] = counts.get(value, 0) + 1
+        return dict(sorted(counts.items(), key=lambda x: x[1], reverse=True))
     
-    def generate_report(self, summary: Dict) -> str:
-        """
-        Generate daily summary report
+    def _generate_report(self, summary: Dict):
+        """Generate a text report of findings."""
+        report_lines = [
+            "=" * 60,
+            "MDLMN CUSTOMER COMPLAINT MONITORING REPORT (RSS)",
+            "=" * 60,
+            f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Method: Reddit RSS Feeds (No API Required)",
+            "",
+            "SUMMARY:",
+            f"  Total findings: {summary['total']}",
+            f"  New (added to spreadsheet): {summary.get('new', 'N/A')}",
+            f"  Duplicates (skipped): {summary.get('duplicates', 'N/A')}",
+            f"  High priority: {summary['high']}",
+            f"  Medium priority: {summary['medium']}",
+            f"  Low priority: {summary['low']}",
+            "",
+            "BY SUBREDDIT:",
+        ]
         
-        Args:
-            summary: Summary dictionary from run_daily_check
-            
-        Returns:
-            Formatted report text
-        """
-        report = f"""
-╔══════════════════════════════════════════════════════════╗
-║         MDLMN DAILY MONITORING REPORT                   ║
-║         {summary['date']}                                   ║
-╚══════════════════════════════════════════════════════════╝
+        for subreddit, count in list(summary['by_subreddit'].items())[:5]:
+            report_lines.append(f"  r/{subreddit}: {count}")
+        
+        report_lines.extend([
+            "",
+            "BY PERSONA:",
+        ])
+        
+        for persona, count in list(summary['by_persona'].items())[:5]:
+            report_lines.append(f"  {persona}: {count}")
+        
+        report_lines.extend([
+            "",
+            "BY PAIN CATEGORY:",
+        ])
+        
+        for category, count in list(summary['by_category'].items())[:5]:
+            report_lines.append(f"  {category}: {count}")
+        
+        report_lines.extend([
+            "",
+            "=" * 60,
+            "TOP FINDINGS:",
+            "=" * 60,
+        ])
+        
+        for i, finding in enumerate(summary['top_findings'][:5], 1):
+            report_lines.extend([
+                "",
+                f"{i}. [{finding['priority']}] r/{finding['subreddit']}",
+                f"   Title: {finding['title'][:70]}...",
+                f"   Persona: {finding['persona']}",
+                f"   Engagement: {finding['engagement_score']} ({finding['score']} upvotes, {finding['num_comments']} comments)",
+                f"   Category: {finding['pain_category']}",
+                f"   URL: {finding['url']}",
+            ])
+        
+        report_lines.extend([
+            "",
+            "=" * 60,
+            "END OF REPORT",
+            "=" * 60,
+        ])
+        
+        report_text = "\n".join(report_lines)
+        
+        # Print to console
+        print("\n" + report_text)
+        
+        # Save to file
+        with open(self.config.REPORT_FILE, 'w') as f:
+            f.write(report_text)
+        
+        print(f"\n📄 Report saved to: {self.config.REPORT_FILE}")
 
-📊 SUMMARY
-──────────────────────────────────────────────────────────
-Total Mentions Found:        {summary['total_found']}
-Quality Findings:            {summary['quality_findings']}
-  • HIGH Priority:           {summary['high_priority']}
-  • MEDIUM Priority:         {summary['medium_priority']}
 
-🎯 TOP FINDINGS
-──────────────────────────────────────────────────────────
-"""
-        
-        # Add top 5 findings
-        top_findings = sorted(
-            summary['findings'],
-            key=lambda x: 1 if x['priority'] == 'HIGH' else 2
-        )[:5]
-        
-        for i, finding in enumerate(top_findings, 1):
-            report += f"""
-{i}. [{finding['priority']}] {finding['platform']} - {finding['community']}
-   Persona: {finding['persona']}
-   Pain Point: {finding['pain_point']}
-   Engagement: {finding['engagement_summary']}
-   URL: {finding['url'][:60]}...
-"""
-        
-        report += f"""
-──────────────────────────────────────────────────────────
-Full details logged to Excel tracker
-"""
-        
-        return report
-
-# ============================================================================
-# MAIN EXECUTION
-# ============================================================================
+# =============================================================================
+# MAIN ENTRY POINT
+# =============================================================================
 
 def main():
-    """Main execution function"""
+    """Main entry point for the RSS monitoring agent."""
+    print("\n" + "="*60)
+    print("MDLMN RSS MONITORING AGENT")
+    print("No Reddit API Required - Uses Public RSS Feeds")
+    print("="*60)
     
-    # Initialize agent
-    agent = MonitoringAgent()
+    # Check dependencies
+    if not EXCEL_AVAILABLE:
+        print("\n⚠️  Warning: openpyxl not installed.")
+        print("   Excel logging will be disabled.")
+        print("   Install with: pip install openpyxl")
     
-    # Run daily check
-    summary = agent.run_daily_check()
+    # Initialize and run
+    config = Config()
+    agent = RSSMonitoringAgent(config)
     
-    # Log to Excel
-    agent.log_to_excel(
-        summary['findings'],
-        Config.TRACKER_FILE
-    )
-    
-    # Generate and display report
-    report = agent.generate_report(summary)
-    print(report)
-    
-    # Save report to file
-    report_filename = f"monitoring_report_{datetime.now().strftime('%Y%m%d')}.txt"
-    with open(report_filename, 'w') as f:
-        f.write(report)
-    
-    print(f"\n💾 Report saved to: {report_filename}")
+    try:
+        summary = agent.run_daily_check()
+        
+        print("\n" + "="*60)
+        print("✅ MONITORING COMPLETE")
+        print("="*60)
+        print(f"Total findings: {summary['total']}")
+        print(f"High priority: {summary['high']}")
+        print(f"Medium priority: {summary['medium']}")
+        print(f"Check {config.TRACKER_FILE} for full details.")
+        print("="*60 + "\n")
+        
+    except KeyboardInterrupt:
+        print("\n\n⚠️ Monitoring interrupted by user.")
+    except Exception as e:
+        print(f"\n❌ Error during monitoring: {e}")
+        raise
+
 
 if __name__ == "__main__":
     main()
